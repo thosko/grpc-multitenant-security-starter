@@ -68,11 +68,12 @@ AuthTenantInterceptor
         │        ├── mock-auth profile → MockTokenValidator (plain text)
         │        └── prod profile      → KeycloakTokenValidator (JWT + JWKS)
         │
-        ├── 3. Extract TokenClaims { subject, tenantId, permissions }
-        │        └── permissions are already filtered to grpc.security.domains
+        ├── 3. Extract TokenClaims { subject, tenantId, roles, permissions }
+        │        └── both are already filtered to grpc.security.domains
         │
         ├── 4. Set Spring SecurityContext
-        │        └── permissions become GrantedAuthority instances
+        │        ├── permissions registered as-is  → hasAuthority('INVOICE_READ_ALL')
+        │        └── roles registered with prefix  → hasRole('MANAGER') / ROLE_MANAGER
         │
         ├── 5. Set TenantContext (thread-local)
         │
@@ -96,20 +97,27 @@ grouped by domain under an `svc` claim:
   "sub": "user-123",
   "tenant_id": "tenant-abc",
   "svc": {
-    "invoice": ["INVOICE_READ", "INVOICE_CREATE"],
-    "orders":  ["ORDER_READ"]
+    "invoice": {
+      "roles":       ["MANAGER"],
+      "permissions": ["INVOICE_READ_ALL", "INVOICE_CREATE", "INVOICE_UPDATE"]
+    },
+    "orders": {
+      "roles":       ["VIEWER"],
+      "permissions": ["ORDER_READ"]
+    }
   }
 }
 ```
 
 The invoice service is configured with `grpc.security.domains=invoice` and only sees
-`INVOICE_READ` and `INVOICE_CREATE`. The orders service, configured with
-`grpc.security.domains=orders`, only sees `ORDER_READ`. Neither service is aware of the
-other's permissions, even though the same token is used.
+the `invoice` entry. Roles become `ROLE_MANAGER` and permissions become `INVOICE_READ_ALL`,
+`INVOICE_CREATE`, `INVOICE_UPDATE` as Spring `GrantedAuthority` instances. The orders service
+never sees these, even though the same token is used.
 
 This means:
-- Permission strings are plain strings — define them however your service needs.
-- The role-to-permission expansion happens in Keycloak (via a Protocol Mapper), not in service code.
+- Use `hasAuthority('INVOICE_READ_ALL')` to check a permission, `hasRole('MANAGER')` to check a role.
+- Prefer permission checks in `@PreAuthorize` — they encode the exact access scope and need no role knowledge.
+- The role/permission population happens in Keycloak (via a Protocol Mapper), not in service code.
 - Adding a new permission requires updating Keycloak and your `@PreAuthorize` annotation. Nothing else.
 
 ### Tenant Isolation
@@ -161,7 +169,8 @@ This code lives in **your service**, not in the starter:
 ```java
 // Your service: se.ts.invoice.domain.security.Permission
 public enum Permission {
-    INVOICE_READ,
+    INVOICE_READ,       // EMPLOYEE level — own-scope read
+    INVOICE_READ_ALL,   // MANAGER level — full read across the tenant
     INVOICE_CREATE,
     INVOICE_UPDATE,
     INVOICE_DELETE
@@ -178,10 +187,12 @@ public enum Role {
     ADMIN(EnumSet.allOf(Permission.class)),
 
     MANAGER(EnumSet.of(
-            Permission.INVOICE_READ,
+            Permission.INVOICE_READ_ALL,
             Permission.INVOICE_CREATE,
             Permission.INVOICE_UPDATE
     )),
+
+    EMPLOYEE(EnumSet.of(Permission.INVOICE_READ)),
 
     USER(EnumSet.noneOf(Permission.class));
 
@@ -209,7 +220,8 @@ The starter enables Spring Security method security automatically:
 @Service
 public class InvoiceService {
 
-    @PreAuthorize("hasAuthority('INVOICE_READ')")
+    // EMPLOYEE (INVOICE_READ) sees own-scope invoices; MANAGER (INVOICE_READ_ALL) sees all
+    @PreAuthorize("hasAuthority('INVOICE_READ') or hasAuthority('INVOICE_READ_ALL')")
     public Invoice getInvoice(String id, String tenantId) {
         return invoiceRepository.findById(id, tenantId)
                 .orElseThrow(() -> new InvoiceNotFoundException(id));
@@ -279,20 +291,33 @@ grpc.security.domains=invoice
 Tokens are plain strings passed as the `authorization: Bearer <token>` gRPC metadata header.
 Two formats are supported:
 
-**Domain-scoped** — use when testing multi-domain setups or verifying domain filtering:
+**Domain-scoped** — use when testing multi-domain setups or verifying domain filtering.
+Within each domain entry, `>` separates the role list (left) from the permission list (right):
 
 ```
-tenantId|userId|domain1:PERM_A,PERM_B;domain2:PERM_C
+tenantId|userId|domain1:ROLE_A,ROLE_B>PERM_A,PERM_B;domain2:ROLE_C>PERM_C
 ```
 
-| Token | tenant | user | Granted (with domains=invoice) |
-|---|---|---|---|
-| `tenant-abc\|user-1\|invoice:INVOICE_READ,INVOICE_CREATE` | tenant-abc | user-1 | INVOICE_READ, INVOICE_CREATE |
-| `tenant-abc\|user-2\|invoice:INVOICE_READ` | tenant-abc | user-2 | INVOICE_READ |
-| `tenant-abc\|user-3\|invoice:INVOICE_READ;orders:ORDER_READ` | tenant-abc | user-3 | INVOICE_READ (orders filtered out) |
-| `tenant-xyz\|user-4\|invoice:INVOICE_READ` | tenant-xyz | user-4 | INVOICE_READ (isolated from tenant-abc) |
+Both sides of `>` are optional:
 
-**Plain** — convenient for single-service development; domain filtering does not apply:
+| Segment | Meaning |
+|---|---|
+| `invoice:MANAGER>INVOICE_READ_ALL,INVOICE_CREATE` | Role MANAGER + two permissions |
+| `invoice:MANAGER>` | Role only, no permissions |
+| `invoice:>INVOICE_READ` | Permission only, no role |
+| `invoice:INVOICE_READ` | No `>` — treated as permission-only (backward-compatible) |
+
+Example tokens with `grpc.security.domains=invoice`:
+
+| Token | Roles granted | Permissions granted |
+|---|---|---|
+| `tenant-abc\|user-1\|invoice:MANAGER>INVOICE_READ_ALL,INVOICE_CREATE` | ROLE_MANAGER | INVOICE_READ_ALL, INVOICE_CREATE |
+| `tenant-abc\|user-2\|invoice:EMPLOYEE>INVOICE_READ` | ROLE_EMPLOYEE | INVOICE_READ |
+| `tenant-abc\|user-3\|invoice:MANAGER>INVOICE_READ_ALL;orders:VIEWER>ORDER_READ` | ROLE_MANAGER | INVOICE_READ_ALL (orders filtered out) |
+| `tenant-xyz\|user-4\|invoice:EMPLOYEE>INVOICE_READ` | ROLE_EMPLOYEE | INVOICE_READ (isolated from tenant-abc) |
+
+**Plain** — convenient for single-service development; domain filtering does not apply,
+and all listed values are treated as permissions (no roles):
 
 ```
 tenantId|userId|PERM_A,PERM_B,PERM_C
@@ -300,8 +325,8 @@ tenantId|userId|PERM_A,PERM_B,PERM_C
 
 | Token | Granted |
 |---|---|
-| `tenant-abc\|user-1\|INVOICE_READ,INVOICE_CREATE,INVOICE_UPDATE,INVOICE_DELETE` | All four permissions |
-| `tenant-abc\|user-2\|INVOICE_READ` | Read only |
+| `tenant-abc\|user-1\|INVOICE_READ_ALL,INVOICE_CREATE,INVOICE_UPDATE,INVOICE_DELETE` | All four permissions |
+| `tenant-abc\|user-2\|INVOICE_READ` | Restricted read only |
 | `tenant-abc\|user-3\|` | No permissions (empty — call will fail @PreAuthorize checks) |
 
 ### Testing with grpcurl
@@ -309,24 +334,24 @@ tenantId|userId|PERM_A,PERM_B,PERM_C
 Install [grpcurl](https://github.com/fullstorydev/grpcurl), then send a request with a mock token:
 
 ```bash
-# Full admin access on tenant-abc
+# Manager access on tenant-abc
 grpcurl \
   -plaintext \
-  -H 'authorization: Bearer tenant-abc|user-1|INVOICE_READ,INVOICE_CREATE,INVOICE_UPDATE,INVOICE_DELETE' \
+  -H 'authorization: Bearer tenant-abc|user-1|invoice:MANAGER>INVOICE_READ_ALL,INVOICE_CREATE,INVOICE_UPDATE' \
   -d '{ "customer_id": "cust-1", "customer_name": "Acme Corp", ... }' \
   localhost:9090 se.ts.invoice.v1.InvoiceService/CreateInvoice
 
-# Read-only access — CreateInvoice will be rejected with PERMISSION_DENIED
+# Employee access — CreateInvoice will be rejected with PERMISSION_DENIED
 grpcurl \
   -plaintext \
-  -H 'authorization: Bearer tenant-abc|user-2|INVOICE_READ' \
+  -H 'authorization: Bearer tenant-abc|user-2|invoice:EMPLOYEE>INVOICE_READ' \
   -d '{ ... }' \
   localhost:9090 se.ts.invoice.v1.InvoiceService/CreateInvoice
 
 # Different tenant — data from tenant-abc is not visible
 grpcurl \
   -plaintext \
-  -H 'authorization: Bearer tenant-xyz|user-1|INVOICE_READ' \
+  -H 'authorization: Bearer tenant-xyz|user-1|invoice:EMPLOYEE>INVOICE_READ' \
   localhost:9090 se.ts.invoice.v1.InvoiceService/ListInvoices
 ```
 
@@ -337,15 +362,21 @@ grpcurl \
 ### Expected Token Structure
 
 The Keycloak JWT must contain a `tenant_id` claim and an `svc` claim with
-domain-keyed permission arrays:
+domain-keyed objects carrying `roles` and `permissions` arrays:
 
 ```json
 {
   "sub": "a1b2c3d4-...",
   "tenant_id": "tenant-abc",
   "svc": {
-    "invoice": ["INVOICE_READ", "INVOICE_CREATE"],
-    "orders":  ["ORDER_READ"]
+    "invoice": {
+      "roles":       ["MANAGER"],
+      "permissions": ["INVOICE_READ_ALL", "INVOICE_CREATE", "INVOICE_UPDATE"]
+    },
+    "orders": {
+      "roles":       ["VIEWER"],
+      "permissions": ["ORDER_READ"]
+    }
   }
 }
 ```
@@ -402,17 +433,19 @@ public class KeycloakTokenValidator implements TokenValidator {
 
             String subject  = claims.getSubject();
             String tenantId = claims.getStringClaim(TENANT_ID_CLAIM);
-            Set<String> permissions = extractPermissions(claims);
+            Set<String> roles       = extractList(claims, "roles");
+            Set<String> permissions = extractList(claims, "permissions");
 
-            return new TokenClaims(subject, tenantId, permissions);
+            return new TokenClaims(subject, tenantId, roles, permissions);
 
         } catch (ParseException | JOSEException e) {
             throw new BadCredentialsException("Invalid JWT: " + e.getMessage(), e);
         }
     }
 
-    private Set<String> extractPermissions(JWTClaimsSet claims) throws ParseException {
-        // svc claim: { "invoice": ["INVOICE_READ", ...], "orders": [...] }
+    @SuppressWarnings("unchecked")
+    private Set<String> extractList(JWTClaimsSet claims, String key) throws ParseException {
+        // svc claim: { "invoice": { "roles": [...], "permissions": [...] }, ... }
         Map<String, Object> svc = (Map<String, Object>) claims.getClaim(SVC_CLAIM);
         if (svc == null) {
             return Set.of();
@@ -423,8 +456,9 @@ public class KeycloakTokenValidator implements TokenValidator {
 
         for (Map.Entry<String, Object> entry : svc.entrySet()) {
             if (domains.isEmpty() || domains.contains(entry.getKey())) {
-                List<String> domainPerms = (List<String>) entry.getValue();
-                result.addAll(domainPerms);
+                Map<String, Object> domainClaims = (Map<String, Object>) entry.getValue();
+                List<String> values = (List<String>) domainClaims.getOrDefault(key, List.of());
+                result.addAll(values);
             }
         }
         return result;
@@ -450,32 +484,45 @@ on your Keycloak client:
 4. Script:
 
 ```javascript
-// Maps Keycloak realm roles to domain permissions in the svc claim.
-// Add a new "when" branch for each service domain.
-var invoice = [];
-var orders  = [];
-
-var roles = user.getRoleMappings().getRealmMappingsStream()
+// Maps Keycloak realm roles to domain roles + permissions in the svc claim.
+// Each domain entry is { roles: [...], permissions: [...] }.
+// Add a new block for each service domain.
+var userRoles = user.getRoleMappings().getRealmMappingsStream()
     .map(function(r) { return r.getName(); })
     .collect(java.util.stream.Collectors.toList());
 
-if (roles.contains('invoice-admin')) {
-    invoice = ['INVOICE_READ','INVOICE_CREATE','INVOICE_UPDATE','INVOICE_DELETE'];
-} else if (roles.contains('invoice-manager')) {
-    invoice = ['INVOICE_READ','INVOICE_CREATE','INVOICE_UPDATE'];
-} else if (roles.contains('invoice-viewer')) {
-    invoice = ['INVOICE_READ'];
+var invoiceRoles = [];
+var invoicePerms = [];
+
+if (userRoles.contains('invoice-admin')) {
+    invoiceRoles = ['ADMIN'];
+    invoicePerms = ['INVOICE_READ','INVOICE_READ_ALL','INVOICE_CREATE','INVOICE_UPDATE','INVOICE_DELETE'];
+} else if (userRoles.contains('invoice-manager')) {
+    invoiceRoles = ['MANAGER'];
+    invoicePerms = ['INVOICE_READ_ALL','INVOICE_CREATE','INVOICE_UPDATE'];
+} else if (userRoles.contains('invoice-employee')) {
+    invoiceRoles = ['EMPLOYEE'];
+    invoicePerms = ['INVOICE_READ'];
 }
 
-if (roles.contains('orders-admin')) {
-    orders = ['ORDER_READ','ORDER_CREATE','ORDER_UPDATE','ORDER_DELETE'];
-} else if (roles.contains('orders-viewer')) {
-    orders = ['ORDER_READ'];
+var ordersRoles = [];
+var ordersPerms = [];
+
+if (userRoles.contains('orders-admin')) {
+    ordersRoles = ['ADMIN'];
+    ordersPerms = ['ORDER_READ','ORDER_CREATE','ORDER_UPDATE','ORDER_DELETE'];
+} else if (userRoles.contains('orders-viewer')) {
+    ordersRoles = ['VIEWER'];
+    ordersPerms = ['ORDER_READ'];
 }
 
 var svc = {};
-if (invoice.length > 0) svc['invoice'] = invoice;
-if (orders.length  > 0) svc['orders']  = orders;
+if (invoiceRoles.length > 0) {
+    svc['invoice'] = { roles: invoiceRoles, permissions: invoicePerms };
+}
+if (ordersRoles.length > 0) {
+    svc['orders'] = { roles: ordersRoles, permissions: ordersPerms };
+}
 
 token.setOtherClaims('svc', svc);
 ```
@@ -515,7 +562,7 @@ All classes in `se.ts.security` are part of the public API and follow semantic v
 | Class / Interface | Description |
 |---|---|
 | `TokenValidator` | Interface to implement for custom token validation (e.g. Keycloak JWT). |
-| `TokenClaims` | Record returned by `TokenValidator`: `subject`, `tenantId`, `permissions`. |
+| `TokenClaims` | Record returned by `TokenValidator`: `subject`, `tenantId`, `roles`, `permissions`. |
 | `TenantContext` | Static thread-local. Call `getTenantId()` anywhere in the request thread. |
 | `GrpcSecurityProperties` | Bound to `grpc.security.*`. Inject to read `domains` in your own `TokenValidator`. |
 | `AuthTenantInterceptor` | The gRPC interceptor. Auto-registered; you do not instantiate it directly. |
