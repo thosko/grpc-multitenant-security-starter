@@ -19,15 +19,23 @@ import java.util.stream.Collectors;
  * <p>Supports two token formats:</p>
  *
  * <p><b>Domain-scoped format</b> (recommended when testing multi-domain setups):</p>
- * <pre>tenantId|userId|domain1:PERM_A,PERM_B;domain2:PERM_C</pre>
- * <p>Example: {@code tenant-abc|user-1|invoice:INVOICE_READ,INVOICE_CREATE;orders:ORDER_READ}</p>
- * <p>The validator extracts permissions only from the domains configured in
+ * <pre>tenantId|userId|domain1:ROLE_A,ROLE_B&gt;PERM_A,PERM_B;domain2:ROLE_C&gt;PERM_C</pre>
+ * <p>The {@code &gt;} character separates the role list from the permission list within
+ * each domain entry. Both sides are optional:</p>
+ * <ul>
+ *   <li>{@code invoice:MANAGER&gt;INVOICE_READ_ALL,INVOICE_CREATE} — role(s) and permissions</li>
+ *   <li>{@code invoice:MANAGER&gt;} — role only, no permissions</li>
+ *   <li>{@code invoice:&gt;INVOICE_READ} — permissions only, no roles (legacy compat)</li>
+ *   <li>{@code invoice:INVOICE_READ,INVOICE_CREATE} — no {@code &gt;}, treated as permissions-only
+ *       (backward-compatible with the old format)</li>
+ * </ul>
+ * <p>The validator extracts roles and permissions only from the domains configured in
  * {@code grpc.security.domains}. If {@code domains} is empty, all are included.</p>
  *
  * <p><b>Plain format</b> (convenient for single-service development):</p>
  * <pre>tenantId|userId|PERM_A,PERM_B,PERM_C</pre>
  * <p>Example: {@code tenant-abc|user-1|INVOICE_READ,INVOICE_CREATE,INVOICE_UPDATE}</p>
- * <p>All listed permissions are included regardless of the {@code domains} configuration.</p>
+ * <p>All listed values are treated as permissions; no domain filtering applies.</p>
  *
  * <p>Activated when the {@code mock-auth} Spring profile is active and no other
  * {@link TokenValidator} bean is present. Replace with a {@code KeycloakTokenValidator}
@@ -40,11 +48,12 @@ public class MockTokenValidator implements TokenValidator {
     private static final String TOKEN_DELIMITER = "\\|";
     private static final String DOMAIN_ENTRY_DELIMITER = ";";
     private static final String DOMAIN_KEY_DELIMITER = ":";
-    private static final String PERMISSION_DELIMITER = ",";
+    private static final String ROLE_PERM_DELIMITER = ">";
+    private static final String LIST_DELIMITER = ",";
     private static final int EXPECTED_PART_COUNT = 3;
     private static final int TENANT_ID_INDEX = 0;
     private static final int USER_ID_INDEX = 1;
-    private static final int PERMISSIONS_INDEX = 2;
+    private static final int CLAIMS_INDEX = 2;
 
     private final List<String> configuredDomains;
 
@@ -63,63 +72,82 @@ public class MockTokenValidator implements TokenValidator {
         String[] parts = token.split(TOKEN_DELIMITER);
         if (parts.length != EXPECTED_PART_COUNT) {
             throw new BadCredentialsException(
-                    "Invalid mock token format. Expected: tenantId|userId|<permissions>");
+                    "Invalid mock token format. Expected: tenantId|userId|<claims>");
         }
 
         String tenantId = parts[TENANT_ID_INDEX].trim();
         String userId = parts[USER_ID_INDEX].trim();
-        String permissionsPart = parts[PERMISSIONS_INDEX].trim();
+        String claimsPart = parts[CLAIMS_INDEX].trim();
 
         if (tenantId.isEmpty() || userId.isEmpty()) {
             throw new BadCredentialsException("tenantId and userId must not be empty");
         }
 
-        Set<String> permissions = isDomainScoped(permissionsPart)
-                ? parseDomainScoped(permissionsPart)
-                : parsePlain(permissionsPart);
+        RolesAndPermissions extracted = isDomainScoped(claimsPart)
+                ? parseDomainScoped(claimsPart)
+                : parsePlain(claimsPart);
 
-        LOG.debug("Mock token validated: user={}, tenant={}, permissions={}", userId, tenantId, permissions);
-        return new TokenClaims(userId, tenantId, permissions);
+        LOG.debug("Mock token validated: user={}, tenant={}, roles={}, permissions={}",
+                userId, tenantId, extracted.roles(), extracted.permissions());
+        return new TokenClaims(userId, tenantId, extracted.roles(), extracted.permissions());
     }
 
     /**
-     * Returns {@code true} if the permissions part uses the domain-scoped format
-     * (i.e. contains a colon separating a domain name from its permissions).
+     * Returns {@code true} if the claims part uses the domain-scoped format
+     * (i.e. contains a colon separating a domain name from its claims).
      */
-    private boolean isDomainScoped(String permissionsPart) {
-        return permissionsPart.contains(DOMAIN_KEY_DELIMITER);
+    private boolean isDomainScoped(String claimsPart) {
+        return claimsPart.contains(DOMAIN_KEY_DELIMITER);
     }
 
     /**
-     * Parses the domain-scoped format: {@code invoice:PERM_A,PERM_B;orders:PERM_C}.
+     * Parses the domain-scoped format:
+     * {@code invoice:MANAGER,AUDITOR>INVOICE_READ_ALL,INVOICE_CREATE;orders:VIEWER>ORDER_READ}.
+     * The {@code >} separator splits roles (left) from permissions (right) within each domain.
      * Filters to only the configured domains; includes all if none are configured.
      */
-    private Set<String> parseDomainScoped(String permissionsPart) {
-        Set<String> result = new HashSet<>();
-        for (String domainEntry : permissionsPart.split(DOMAIN_ENTRY_DELIMITER)) {
-            String[] keyAndPerms = domainEntry.split(DOMAIN_KEY_DELIMITER, 2);
-            if (keyAndPerms.length != 2) {
+    private RolesAndPermissions parseDomainScoped(String claimsPart) {
+        Set<String> roles = new HashSet<>();
+        Set<String> permissions = new HashSet<>();
+
+        for (String domainEntry : claimsPart.split(DOMAIN_ENTRY_DELIMITER)) {
+            String[] keyAndClaims = domainEntry.split(DOMAIN_KEY_DELIMITER, 2);
+            if (keyAndClaims.length != 2) {
                 continue;
             }
-            String domain = keyAndPerms[0].trim();
-            if (configuredDomains.isEmpty() || configuredDomains.contains(domain)) {
-                Arrays.stream(keyAndPerms[1].split(PERMISSION_DELIMITER))
-                        .map(String::trim)
-                        .filter(p -> !p.isEmpty())
-                        .forEach(result::add);
+            String domain = keyAndClaims[0].trim();
+            if (!configuredDomains.isEmpty() && !configuredDomains.contains(domain)) {
+                continue;
+            }
+
+            String claimsSegment = keyAndClaims[1];
+            if (claimsSegment.contains(ROLE_PERM_DELIMITER)) {
+                String[] rolePerm = claimsSegment.split(ROLE_PERM_DELIMITER, 2);
+                splitToSet(rolePerm[0]).forEach(roles::add);
+                splitToSet(rolePerm[1]).forEach(permissions::add);
+            } else {
+                // backward-compatible: no '>' means permissions-only
+                splitToSet(claimsSegment).forEach(permissions::add);
             }
         }
-        return result;
+        return new RolesAndPermissions(roles, permissions);
     }
 
     /**
      * Parses the plain format: {@code PERM_A,PERM_B,PERM_C}.
-     * All permissions are included; domain filtering does not apply.
+     * All values are treated as permissions; no roles, no domain filtering.
      */
-    private Set<String> parsePlain(String permissionsPart) {
-        return Arrays.stream(permissionsPart.split(PERMISSION_DELIMITER))
+    private RolesAndPermissions parsePlain(String claimsPart) {
+        return new RolesAndPermissions(Set.of(), splitToSet(claimsPart));
+    }
+
+    private Set<String> splitToSet(String csv) {
+        return Arrays.stream(csv.split(LIST_DELIMITER))
                 .map(String::trim)
-                .filter(p -> !p.isEmpty())
+                .filter(s -> !s.isEmpty())
                 .collect(Collectors.toSet());
     }
+
+    /** Carries extracted roles and permissions from a single parse pass. */
+    private record RolesAndPermissions(Set<String> roles, Set<String> permissions) { }
 }

@@ -26,6 +26,7 @@ class MockTokenValidatorTest {
         assertThat(claims.tenantId()).isEqualTo("tenant-abc");
         assertThat(claims.subject()).isEqualTo("user-1");
         assertThat(claims.permissions()).containsExactlyInAnyOrder("INVOICE_READ", "INVOICE_CREATE");
+        assertThat(claims.roles()).isEmpty();
     }
 
     @Test
@@ -40,19 +41,48 @@ class MockTokenValidatorTest {
         assertThat(claims.permissions()).containsExactlyInAnyOrder("INVOICE_READ", "ORDER_READ");
     }
 
-    // --- Domain-scoped format ---
+    // --- Domain-scoped format with roles ---
+
+    @Test
+    void validate_domainScopedFormat_withRoles_extractsRolesAndPermissions() {
+        // given
+        MockTokenValidator validator = validatorWithDomains("invoice");
+
+        // when
+        TokenClaims claims = validator.validate(
+                "tenant-abc|user-1|invoice:MANAGER>INVOICE_READ_ALL,INVOICE_CREATE;orders:VIEWER>ORDER_READ");
+
+        // then — only invoice extracted; roles and permissions both populated
+        assertThat(claims.roles()).containsExactlyInAnyOrder("MANAGER");
+        assertThat(claims.permissions()).containsExactlyInAnyOrder("INVOICE_READ_ALL", "INVOICE_CREATE");
+    }
+
+    @Test
+    void validate_domainScopedFormat_multipleRoles_extractsAll() {
+        // given
+        MockTokenValidator validator = validatorWithDomains("invoice");
+
+        // when
+        TokenClaims claims = validator.validate(
+                "tenant-abc|user-1|invoice:MANAGER,AUDITOR>INVOICE_READ_ALL,INVOICE_EXPORT");
+
+        // then
+        assertThat(claims.roles()).containsExactlyInAnyOrder("MANAGER", "AUDITOR");
+        assertThat(claims.permissions()).containsExactlyInAnyOrder("INVOICE_READ_ALL", "INVOICE_EXPORT");
+    }
 
     @Test
     void validate_domainScopedFormat_extractsConfiguredDomain() {
         // given
         MockTokenValidator validator = validatorWithDomains("invoice");
 
-        // when
+        // when — backward-compat: no '>' separator, permissions only
         TokenClaims claims = validator.validate(
                 "tenant-abc|user-1|invoice:INVOICE_READ,INVOICE_CREATE;orders:ORDER_READ");
 
-        // then — only invoice permissions extracted
+        // then — only invoice permissions extracted, no roles
         assertThat(claims.permissions()).containsExactlyInAnyOrder("INVOICE_READ", "INVOICE_CREATE");
+        assertThat(claims.roles()).isEmpty();
     }
 
     @Test
@@ -62,10 +92,11 @@ class MockTokenValidatorTest {
 
         // when
         TokenClaims claims = validator.validate(
-                "tenant-abc|user-1|invoice:INVOICE_READ;billing:BILLING_READ;orders:ORDER_READ");
+                "tenant-abc|user-1|invoice:MANAGER>INVOICE_READ_ALL;billing:AUDITOR>BILLING_READ;orders:VIEWER>ORDER_READ");
 
         // then — invoice + billing included, orders excluded
-        assertThat(claims.permissions()).containsExactlyInAnyOrder("INVOICE_READ", "BILLING_READ");
+        assertThat(claims.roles()).containsExactlyInAnyOrder("MANAGER", "AUDITOR");
+        assertThat(claims.permissions()).containsExactlyInAnyOrder("INVOICE_READ_ALL", "BILLING_READ");
     }
 
     @Test
@@ -75,9 +106,10 @@ class MockTokenValidatorTest {
 
         // when
         TokenClaims claims = validator.validate(
-                "tenant-abc|user-1|invoice:INVOICE_READ;orders:ORDER_READ");
+                "tenant-abc|user-1|invoice:MANAGER>INVOICE_READ;orders:VIEWER>ORDER_READ");
 
         // then
+        assertThat(claims.roles()).containsExactlyInAnyOrder("MANAGER", "VIEWER");
         assertThat(claims.permissions()).containsExactlyInAnyOrder("INVOICE_READ", "ORDER_READ");
     }
 
@@ -88,10 +120,11 @@ class MockTokenValidatorTest {
 
         // when
         TokenClaims claims = validator.validate(
-                "tenant-abc|user-1|invoice:INVOICE_READ,INVOICE_CREATE");
+                "tenant-abc|user-1|invoice:MANAGER>INVOICE_READ_ALL,INVOICE_CREATE");
 
         // then
         assertThat(claims.permissions()).isEmpty();
+        assertThat(claims.roles()).isEmpty();
     }
 
     // --- Field extraction ---

@@ -82,9 +82,13 @@ public class AuthTenantInterceptor implements ServerInterceptor {
             return new ServerCall.Listener<>() { };
         }
 
-        Set<SimpleGrantedAuthority> authorities = claims.permissions().stream()
+        Set<SimpleGrantedAuthority> authorities = new java.util.HashSet<>();
+        claims.permissions().stream()
                 .map(SimpleGrantedAuthority::new)
-                .collect(Collectors.toSet());
+                .forEach(authorities::add);
+        claims.roles().stream()
+                .map(role -> new SimpleGrantedAuthority("ROLE_" + role))
+                .forEach(authorities::add);
 
         UsernamePasswordAuthenticationToken authentication =
                 new UsernamePasswordAuthenticationToken(claims.subject(), null, authorities);

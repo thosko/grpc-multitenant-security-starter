@@ -97,9 +97,9 @@ class AuthTenantInterceptorTest {
     @Test
     void interceptCall_validToken_doesNotCloseCall() {
         // given
-        Metadata headers = headersWithToken("tenant-abc|user-1|INVOICE_READ");
+        Metadata headers = headersWithToken("tenant-abc|user-1|invoice:EMPLOYEE>INVOICE_READ");
         when(tokenValidator.validate(any())).thenReturn(
-                new TokenClaims("user-1", "tenant-abc", Set.of("INVOICE_READ")));
+                new TokenClaims("user-1", "tenant-abc", Set.of("EMPLOYEE"), Set.of("INVOICE_READ")));
         when(serverCallHandler.startCall(any(), any())).thenReturn(new ServerCall.Listener<>() { });
 
         // when
@@ -114,7 +114,7 @@ class AuthTenantInterceptorTest {
         // given
         Metadata headers = headersWithToken("my-raw-token");
         when(tokenValidator.validate("my-raw-token")).thenReturn(
-                new TokenClaims("user-1", "tenant-abc", Set.of()));
+                new TokenClaims("user-1", "tenant-abc", Set.of(), Set.of()));
         when(serverCallHandler.startCall(any(), any())).thenReturn(new ServerCall.Listener<>() { });
 
         // when
@@ -128,12 +128,15 @@ class AuthTenantInterceptorTest {
     void tenantAwareListener_setsTenantContextOnHalfClose() {
         // given
         when(tokenValidator.validate(any())).thenReturn(
-                new TokenClaims("user-1", "tenant-abc", Set.of("INVOICE_READ")));
+                new TokenClaims("user-1", "tenant-abc", Set.of("EMPLOYEE"), Set.of("INVOICE_READ")));
 
         String[] capturedTenant = {null};
-        when(serverCallHandler.startCall(any(), any())).thenAnswer(inv -> {
-            capturedTenant[0] = TenantContext.getTenantId();
-            return new ServerCall.Listener<>() { };
+        // Capture is inside the delegate's onHalfClose — that's where runWithContext is active
+        when(serverCallHandler.startCall(any(), any())).thenReturn(new ServerCall.Listener<>() {
+            @Override
+            public void onHalfClose() {
+                capturedTenant[0] = TenantContext.getTenantId();
+            }
         });
 
         // when
@@ -149,7 +152,7 @@ class AuthTenantInterceptorTest {
     void tenantAwareListener_clearsTenantContextAfterHalfClose() {
         // given
         when(tokenValidator.validate(any())).thenReturn(
-                new TokenClaims("user-1", "tenant-abc", Set.of()));
+                new TokenClaims("user-1", "tenant-abc", Set.of(), Set.of()));
         when(serverCallHandler.startCall(any(), any())).thenReturn(new ServerCall.Listener<>() { });
 
         // when
@@ -166,19 +169,22 @@ class AuthTenantInterceptorTest {
     void tenantAwareListener_setsPermissionsInSecurityContext() {
         // given
         when(tokenValidator.validate(any())).thenReturn(
-                new TokenClaims("user-1", "tenant-abc", Set.of("INVOICE_READ", "INVOICE_CREATE")));
+                new TokenClaims("user-1", "tenant-abc", Set.of(), Set.of("INVOICE_READ", "INVOICE_CREATE")));
 
         String[] capturedAuthorities = {null};
-        when(serverCallHandler.startCall(any(), any())).thenAnswer(inv -> {
-            var auth = SecurityContextHolder.getContext().getAuthentication();
-            if (auth != null) {
-                capturedAuthorities[0] = auth.getAuthorities().stream()
-                        .map(a -> a.getAuthority())
-                        .sorted()
-                        .reduce((a, b) -> a + "," + b)
-                        .orElse("");
+        // Capture inside the delegate's onHalfClose — that's where SecurityContext is active
+        when(serverCallHandler.startCall(any(), any())).thenReturn(new ServerCall.Listener<>() {
+            @Override
+            public void onHalfClose() {
+                var auth = SecurityContextHolder.getContext().getAuthentication();
+                if (auth != null) {
+                    capturedAuthorities[0] = auth.getAuthorities().stream()
+                            .map(a -> a.getAuthority())
+                            .sorted()
+                            .reduce((a, b) -> a + "," + b)
+                            .orElse("");
+                }
             }
-            return new ServerCall.Listener<>() { };
         });
 
         // when
@@ -188,6 +194,37 @@ class AuthTenantInterceptorTest {
 
         // then
         assertThat(capturedAuthorities[0]).isEqualTo("INVOICE_CREATE,INVOICE_READ");
+    }
+
+    @Test
+    void tenantAwareListener_setsRolesAsRolePrefixedAuthorities() {
+        // given
+        when(tokenValidator.validate(any())).thenReturn(
+                new TokenClaims("user-1", "tenant-abc", Set.of("MANAGER"), Set.of("INVOICE_READ_ALL")));
+
+        String[] capturedAuthorities = {null};
+        // Capture inside the delegate's onHalfClose — that's where SecurityContext is active
+        when(serverCallHandler.startCall(any(), any())).thenReturn(new ServerCall.Listener<>() {
+            @Override
+            public void onHalfClose() {
+                var auth = SecurityContextHolder.getContext().getAuthentication();
+                if (auth != null) {
+                    capturedAuthorities[0] = auth.getAuthorities().stream()
+                            .map(a -> a.getAuthority())
+                            .sorted()
+                            .reduce((a, b) -> a + "," + b)
+                            .orElse("");
+                }
+            }
+        });
+
+        // when
+        ServerCall.Listener<Object> listener =
+                interceptor.interceptCall(serverCall, headersWithToken("t"), serverCallHandler);
+        listener.onHalfClose();
+
+        // then — both ROLE_MANAGER and INVOICE_READ_ALL must be present
+        assertThat(capturedAuthorities[0]).isEqualTo("INVOICE_READ_ALL,ROLE_MANAGER");
     }
 
     private Metadata headersWithToken(String token) {
